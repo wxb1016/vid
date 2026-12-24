@@ -1,10 +1,13 @@
 name: Render SMKTA 3D Documentary
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Mod render (preview = 5 saat laju untuk semakan, full = 75 saat penuh)'
+        description: 'Mod render (preview = 5 saat laju, full = 75 saat penuh)'
         required: true
         default: 'preview'
         type: choice
@@ -12,7 +15,7 @@ on:
           - preview
           - full
       scale:
-        description: 'Skala resolusi (0.5 = 540p laju, 0.667 = 720p, 1 = 1080p penuh)'
+        description: 'Skala resolusi (0.5 = 540p, 0.667 = 720p, 1 = 1080p)'
         required: true
         default: '0.667'
         type: choice
@@ -35,7 +38,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: 3. Sediakan Python 3.11 (untuk Edge-TTS)
+      - name: 3. Sediakan Python 3.11 (Edge-TTS)
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -51,27 +54,722 @@ jobs:
           sudo apt-get install -y -qq libasound2
           pip install --quiet edge-tts
 
-      - name: 5. Pasang pakej npm
-        run: npm install
-
-      - name: 6. Tarik footprint sebenar OSM (jika src/data/osm_smkta.json belum wujud)
+      - name: 5. Auto-jana semua fail projek 3D (tanpa Blender)
         run: |
-          mkdir -p src/data public out
-          if [ ! -f "src/data/osm_smkta.json" ]; then
-            node scripts/fetch-osm.mjs
+          mkdir -p src/components src/shaders src/data scripts public out
+
+          cat <<'EOF' > package.json
+          {
+            "name": "smkta-3d-doc",
+            "version": "1.0.0",
+            "private": true,
+            "scripts": {
+              "fetch-osm": "node scripts/fetch-osm.mjs",
+              "audio": "bash scripts/build-audio.sh",
+              "render": "remotion render src/index.ts SmktaDocumentary out/smkta_raw.mp4 --gl=swangle"
+            },
+            "dependencies": {
+              "@react-three/fiber": "8.17.10",
+              "@remotion/cli": "4.0.250",
+              "@remotion/three": "4.0.250",
+              "react": "18.3.1",
+              "react-dom": "18.3.1",
+              "remotion": "4.0.250",
+              "three": "0.170.0"
+            },
+            "devDependencies": {
+              "@types/react": "18.3.12",
+              "@types/three": "0.170.0",
+              "typescript": "5.7.2"
+            }
+          }
+          EOF
+
+          cat <<'EOF' > tsconfig.json
+          {
+            "compilerOptions": {
+              "target": "ES2022",
+              "lib": ["ES2022", "DOM", "DOM.Iterable"],
+              "module": "ESNext",
+              "moduleResolution": "bundler",
+              "jsx": "react-jsx",
+              "resolveJsonModule": true,
+              "esModuleInterop": true,
+              "strict": false,
+              "skipLibCheck": true
+            },
+            "include": ["src"]
+          }
+          EOF
+
+          cat <<'EOF' > scripts/fetch-osm.mjs
+          import fs from 'node:fs/promises';
+          import path from 'node:path';
+
+          const LAT0 = 3.48728;
+          const LON0 = 103.39642;
+          const RADIUS_M = 280;
+          const M_PER_LAT = 110583;
+          const M_PER_LON = 111320 * Math.cos((LAT0 * Math.PI) / 180);
+
+          const toLocalXZ = (lat, lon) => [
+            Number(((lon - LON0) * M_PER_LON).toFixed(2)),
+            Number((-(lat - LAT0) * M_PER_LAT).toFixed(2)),
+          ];
+
+          const query = `
+          [out:json][timeout:25];
+          (
+            way["building"](around:${RADIUS_M},${LAT0},${LON0});
+            relation["building"](around:${RADIUS_M},${LAT0},${LON0});
+            way["highway"](around:${RADIUS_M},${LAT0},${LON0});
+            way["leisure"~"pitch|park|playground|track"](around:${RADIUS_M},${LAT0},${LON0});
+          );
+          out geom;
+          `;
+
+          const ENDPOINTS = [
+            'https://overpass-api.de/api/interpreter',
+            'https://overpass.kumi.systems/api/interpreter',
+          ];
+
+          function estimateHeight(tags = {}) {
+            if (tags.height) {
+              const p = parseFloat(String(tags.height).replace(/[^\d.]/g, ''));
+              if (!Number.isNaN(p) && p > 0) return p;
+            }
+            if (tags['building:levels']) {
+              const l = parseFloat(tags['building:levels']);
+              if (!Number.isNaN(l) && l > 0) return l * 3.4;
+            }
+            const b = (tags.building || '').toLowerCase();
+            if (b === 'school') return 7.8;
+            if (b === 'mosque' || tags.amenity === 'place_of_worship') return 7.0;
+            if (b === 'dormitory') return 9.5;
+            return 6.0;
+          }
+
+          function roadWidth(hw = '') {
+            if (hw === 'primary' || hw === 'secondary') return 9.0;
+            if (hw === 'tertiary') return 7.5;
+            if (hw === 'residential' || hw === 'unclassified') return 6.0;
+            if (hw === 'service') return 4.2;
+            if (hw === 'footway' || hw === 'path') return 2.2;
+            return 4.5;
+          }
+
+          function extractPoints(el) {
+            if (el.type === 'way' && Array.isArray(el.geometry)) {
+              return el.geometry.map((p) => toLocalXZ(p.lat, p.lon));
+            }
+            if (el.type === 'relation' && Array.isArray(el.members)) {
+              const outer = el.members.find((m) => m.role === 'outer' && Array.isArray(m.geometry));
+              if (outer) return outer.geometry.map((p) => toLocalXZ(p.lat, p.lon));
+            }
+            return [];
+          }
+
+          function isNearSchool(pts) {
+            let cx = 0, cz = 0;
+            for (const [x, z] of pts) { cx += x; cz += z; }
+            return Math.hypot(cx / pts.length, cz / pts.length) < 125;
+          }
+
+          async function run() {
+            const outPath = path.resolve('src/data/osm_smkta.json');
+            await fs.mkdir(path.dirname(outPath), { recursive: true });
+            let raw = null;
+            for (const url of ENDPOINTS) {
+              try {
+                const res = await fetch(url, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'User-Agent': 'smkta-3d-doc/1.0',
+                  },
+                  body: new URLSearchParams({ data: query }),
+                  signal: AbortSignal.timeout(28000),
+                });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                raw = await res.json();
+                break;
+              } catch (err) {
+                console.warn(`Overpass cuba gagal (${url}):`, err.message);
+              }
+            }
+
+            const buildings = [], roads = [], pitches = [];
+            for (const el of raw?.elements || []) {
+              const tags = el.tags || {};
+              const pts = extractPoints(el);
+              if (pts.length < 2) continue;
+              if (tags.building && pts.length >= 4) {
+                buildings.push({
+                  id: `${el.type}/${el.id}`,
+                  name: tags.name || null,
+                  kind: tags.building,
+                  height: Number(estimateHeight(tags).toFixed(2)),
+                  inCampus: isNearSchool(pts),
+                  points: pts,
+                });
+              } else if (tags.highway) {
+                roads.push({
+                  id: `${el.type}/${el.id}`,
+                  name: tags.name || null,
+                  highway: tags.highway,
+                  width: roadWidth(tags.highway),
+                  points: pts,
+                });
+              } else if (tags.leisure && pts.length >= 4) {
+                pitches.push({
+                  id: `${el.type}/${el.id}`,
+                  name: tags.name || null,
+                  sport: tags.sport || null,
+                  points: pts,
+                });
+              }
+            }
+
+            await fs.writeFile(
+              outPath,
+              JSON.stringify({ origin: { lat: LAT0, lon: LON0 }, buildings, roads, pitches }, null, 2)
+            );
+            console.log(`OSM siap -> Bangunan: ${buildings.length}, Jalan: ${roads.length}, Padang: ${pitches.length}`);
+          }
+
+          run();
+          EOF
+
+          cat <<'EOF' > scripts/build-audio.sh
+          #!/usr/bin/env bash
+          set -e
+          mkdir -p public out
+
+          cat <<'TXT' > /tmp/vo_text.txt
+          Di Bandar Diraja Pekan, tersergam sebuah institusi yang telah melahirkan ribuan generasi — Sekolah Menengah Kebangsaan Tengku Abdullah. Namun kisahnya tidak bermula di Jalan Haji Montok. Pada tahun 1965, ia dibuka sebagai Sekolah Aneka Jurusan, menumpang di bangunan Sekolah Kebangsaan Pusat, kini dikenali sebagai SK Seri Biram. Tahun 1967 menyaksikan bangunan baharu dan asrama mula diduduki, sebelum dirasmikan oleh Almarhum Sultan Abu Bakar pada 23 Mei 1969 sebagai Sekolah Menengah Rendah Kebangsaan Pekan. Pada 16 Februari 1979, nama keramat Tengku Abdullah dirasmikan. Kampus terus berkembang dengan terbinanya surau pada 1985, padang sekolah pada 1986, dan gelanggang tenis sempena Jubli Perak tahun 1990. Melangkah ke alaf baharu, PPKI bermula pada 2002, blok empat tingkat mula dibina pada 2009, dan pada Jun 2010 sekolah mula beroperasi dalam satu sesi penuh. Dari tapak tumpang hingga menjadi kebanggaan warga Pekan — inilah legasi SMK Tengku Abdullah.
+          TXT
+
+          if edge-tts --voice ms-MY-OsmanNeural --rate="-4%" --text "$(cat /tmp/vo_text.txt)" --write-media public/vo_smkta.mp3 --write-subtitles public/vo_smkta.srt; then
+            if [ -f "public/bg_music.mp3" ]; then
+              ffmpeg -y -i public/vo_smkta.mp3 -stream_loop -1 -i public/bg_music.mp3 \
+                -filter_complex "[1:a]volume=0.18[bg];[0:a]apad=pad_dur=75[vo];[bg][vo]amix=inputs=2:duration=shortest:normalize=0[a]" \
+                -map "[a]" -t 75 out/master_audio.wav
+            else
+              ffmpeg -y -i public/vo_smkta.mp3 -af "apad=pad_dur=75" -t 75 out/master_audio.wav
+            fi
           else
-            echo "Menggunakan src/data/osm_smkta.json sedia ada."
+            echo "Edge-TTS gagal sementara — guna audio senyap supaya render video tetap siap."
+            touch public/vo_smkta.srt
+            ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=stereo -t 75 out/master_audio.wav
           fi
-
-      - name: 7. Jana Voice Over Bahasa Melayu & Audio Master
-        run: |
+          EOF
           chmod +x scripts/build-audio.sh
-          bash scripts/build-audio.sh
 
-      - name: 8. Render video 3D Remotion + Three.js (--gl=swangle)
+          cat <<'EOF' > src/index.ts
+          import { registerRoot } from 'remotion';
+          import { RemotionRoot } from './Root';
+          registerRoot(RemotionRoot);
+          EOF
+
+          cat <<'EOF' > src/Root.tsx
+          import React from 'react';
+          import { Composition } from 'remotion';
+          import { SmktaVideo } from './Video';
+
+          export const RemotionRoot: React.FC = () => {
+            return (
+              <Composition
+                id="SmktaDocumentary"
+                component={SmktaVideo}
+                durationInFrames={2250}
+                fps={30}
+                width={1920}
+                height={1080}
+              />
+            );
+          };
+          EOF
+
+          cat <<'EOF' > src/shaders/CinematicPost.tsx
+          import React, { useEffect, useMemo } from 'react';
+          import { useFrame, useThree } from '@react-three/fiber';
+          import { useCurrentFrame, useVideoConfig } from 'remotion';
+          import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+          import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+          import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+          import * as THREE from 'three';
+
+          const CinematicShader = {
+            uniforms: {
+              tDiffuse: { value: null },
+              uResolution: { value: new THREE.Vector2(1920, 1080) },
+              uTime: { value: 0 },
+              uChromaStrength: { value: 0.0024 },
+              uBlurRadius: { value: 0.9 },
+            },
+            vertexShader: `
+              varying vec2 vUv;
+              void main() {
+                vUv = uv;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+              }
+            `,
+            fragmentShader: `
+              uniform sampler2D tDiffuse;
+              uniform vec2 uResolution;
+              uniform float uTime;
+              uniform float uChromaStrength;
+              uniform float uBlurRadius;
+              varying vec2 vUv;
+
+              vec3 acesFilm(vec3 x) {
+                return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+              }
+
+              float hash(vec2 p) {
+                return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+              }
+
+              void main() {
+                vec2 center = vUv - 0.5;
+                float dist = length(center);
+
+                // Radial Chromatic Aberration
+                vec2 ca = center * dist * uChromaStrength * 2.8;
+                vec3 base = vec3(
+                  texture2D(tDiffuse, vUv + ca).r,
+                  texture2D(tDiffuse, vUv).g,
+                  texture2D(tDiffuse, vUv - ca).b
+                );
+
+                // Cinematic High-Frequency Soft Blur
+                float edgeSoft = smoothstep(0.22, 0.85, dist) * 1.5;
+                vec2 texel = (uBlurRadius / uResolution) * (0.65 + edgeSoft);
+                vec3 blur = (
+                  texture2D(tDiffuse, vUv + vec2( texel.x,  0.0)).rgb +
+                  texture2D(tDiffuse, vUv + vec2(-texel.x,  0.0)).rgb +
+                  texture2D(tDiffuse, vUv + vec2( 0.0,  texel.y)).rgb +
+                  texture2D(tDiffuse, vUv + vec2( 0.0, -texel.y)).rgb
+                ) * 0.25;
+
+                vec3 col = mix(base, blur, clamp(0.16 + edgeSoft * 0.24, 0.0, 0.48));
+
+                // ACES Filmic + Golden Documentary Grade
+                col = acesFilm(col * 1.12);
+                float luma = dot(col, vec3(0.299, 0.587, 0.114));
+                col *= mix(vec3(0.92, 0.98, 1.05), vec3(1.07, 1.01, 0.93), smoothstep(0.2, 0.85, luma));
+
+                // Vignette & Film Grain
+                col *= smoothstep(1.08, 0.36, dist);
+                col += (hash(vUv * uResolution + fract(uTime * 0.73) * 100.0) - 0.5) * 0.022;
+
+                gl_FragColor = vec4(col, 1.0);
+              }
+            `,
+          };
+
+          export const CinematicPost: React.FC = () => {
+            const { gl, scene, camera, size } = useThree();
+            const frame = useCurrentFrame();
+            const { fps } = useVideoConfig();
+
+            const { composer, pass } = useMemo(() => {
+              const comp = new EffectComposer(gl);
+              comp.setSize(size.width, size.height);
+              comp.addPass(new RenderPass(scene, camera));
+              const sp = new ShaderPass(CinematicShader);
+              sp.uniforms.uResolution.value.set(size.width, size.height);
+              comp.addPass(sp);
+              return { composer: comp, pass: sp };
+            }, [gl, scene, camera, size.width, size.height]);
+
+            useEffect(() => () => composer.dispose(), [composer]);
+
+            useFrame(() => {
+              pass.uniforms.uTime.value = frame / fps;
+              composer.render();
+            }, 1);
+
+            return null;
+          };
+          EOF
+
+          cat <<'EOF' > src/components/SmktaScene.tsx
+          import React, { useLayoutEffect, useMemo } from 'react';
+          import { useThree } from '@react-three/fiber';
+          import { interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
+          import * as THREE from 'three';
+          import osmData from '../data/osm_smkta.json';
+
+          type Pt = [number, number];
+          type OsmBuilding = { id: string; name: string | null; kind: string; height: number; inCampus: boolean; points: Pt[] };
+          type OsmRoad = { id: string; name: string | null; highway: string; width: number; points: Pt[] };
+          type OsmPitch = { id: string; name: string | null; sport: string | null; points: Pt[] };
+
+          const FALLBACK_BLOCKS = [
+            { id: 'A', pos: [0, 0, -10] as [number, number, number], size: [34, 8, 8] as [number, number, number], wall: '#ece6da', roof: '#8c3c2f', startSec: 22, floors: 2 },
+            { id: 'B', pos: [-20, 0, 2] as [number, number, number], size: [26, 7.5, 7.5] as [number, number, number], wall: '#e8e1d5', roof: '#8c3c2f', startSec: 25, floors: 2 },
+            { id: 'C', pos: [16, 0, 3] as [number, number, number], size: [24, 7.5, 7.5] as [number, number, number], wall: '#e6dfd2', roof: '#8c3c2f', startSec: 27, floors: 2 },
+            { id: 'D', pos: [-2, 0, 14] as [number, number, number], size: [28, 8, 8] as [number, number, number], wall: '#e4ddd0', roof: '#7c362c', startSec: 29, floors: 2 },
+            { id: 'Asrama', pos: [34, 0, -8] as [number, number, number], size: [18, 9, 14] as [number, number, number], wall: '#e2dcd2', roof: '#6c3a32', startSec: 31, floors: 3 },
+            { id: 'EF', pos: [-34, 0, -14] as [number, number, number], size: [14, 8, 22] as [number, number, number], wall: '#e8e2d7', roof: '#843a30', startSec: 34, floors: 2 },
+            { id: 'Surau', pos: [26, 0, 16] as [number, number, number], size: [11, 6.5, 11] as [number, number, number], wall: '#f4f1ea', roof: '#2d6a56', startSec: 40, floors: 1 },
+            { id: 'Blok4T', pos: [2, 0, 1] as [number, number, number], size: [28, 15.5, 9] as [number, number, number], wall: '#f2ece2', roof: '#5a3228', startSec: 53, floors: 4 },
+          ];
+
+          function makeNoiseTexture(baseHex: string, streakHex: string, stripe = false) {
+            const c = document.createElement('canvas');
+            c.width = 256;
+            c.height = 256;
+            const ctx = c.getContext('2d')!;
+            ctx.fillStyle = baseHex;
+            ctx.fillRect(0, 0, 256, 256);
+            ctx.fillStyle = streakHex;
+            for (let i = 0; i < 600; i++) {
+              const x = (Math.sin(i * 12.989) * 0.5 + 0.5) * 256;
+              const y = (Math.sin(i * 78.233) * 0.5 + 0.5) * 256;
+              ctx.globalAlpha = 0.08;
+              ctx.fillRect(x, y, stripe ? 256 : 4, stripe ? 3 : 4);
+            }
+            const t = new THREE.CanvasTexture(c);
+            t.wrapS = t.wrapT = THREE.RepeatWrapping;
+            t.colorSpace = THREE.SRGBColorSpace;
+            return t;
+          }
+
+          function makeShape(points: Pt[]) {
+            const s = new THREE.Shape();
+            points.forEach(([x, z], i) => (i === 0 ? s.moveTo(x, -z) : s.lineTo(x, -z)));
+            s.closePath();
+            return s;
+          }
+
+          function makeRoadGeo(points: Pt[], width: number, y = 0.05) {
+            const pos: number[] = [];
+            const idx: number[] = [];
+            const half = width / 2;
+            for (let i = 0; i < points.length; i++) {
+              const prev = points[Math.max(0, i - 1)];
+              const curr = points[i];
+              const next = points[Math.min(points.length - 1, i + 1)];
+              let dx = next[0] - prev[0];
+              let dz = next[1] - prev[1];
+              const len = Math.hypot(dx, dz) || 1;
+              dx /= len; dz /= len;
+              pos.push(curr[0] - dz * half, y, curr[1] + dx * half);
+              pos.push(curr[0] + dz * half, y, curr[1] - dx * half);
+              if (i > 0) {
+                const b = i * 2;
+                idx.push(b - 2, b - 1, b, b - 1, b + 1, b);
+              }
+            }
+            const g = new THREE.BufferGeometry();
+            g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+            g.setIndex(idx);
+            g.computeVertexNormals();
+            return g;
+          }
+
+          const OsmBuildingMesh: React.FC<{ item: OsmBuilding; idx: number }> = ({ item, idx }) => {
+            const frame = useCurrentFrame();
+            const { fps } = useVideoConfig();
+            const sec = frame / fps;
+
+            const { wallGeo, roofGeo } = useMemo(() => {
+              const sh = makeShape(item.points);
+              const w = new THREE.ExtrudeGeometry(sh, { depth: item.height, bevelEnabled: false });
+              w.rotateX(-Math.PI / 2);
+              const r = new THREE.ExtrudeGeometry(sh, { depth: 0.45, bevelEnabled: true, bevelThickness: 0.25, bevelSize: 0.3, bevelSegments: 1 });
+              r.rotateX(-Math.PI / 2);
+              return { wallGeo: w, roofGeo: r };
+            }, [item]);
+
+            const startSec = item.inCampus ? 2 + (idx % 12) * 3.0 : 0;
+            const grow = item.inCampus
+              ? spring({ frame: Math.max(0, frame - startSec * fps), fps, config: { damping: 18, stiffness: 52, mass: 1.15 } })
+              : 1;
+
+            if (item.inCampus && sec < startSec - 1.5) return null;
+            if (item.inCampus && sec < startSec) {
+              return (
+                <mesh geometry={wallGeo} scale={[1, 0.08, 1]}>
+                  <meshBasicMaterial color="#4ce0ff" wireframe transparent opacity={0.55} />
+                </mesh>
+              );
+            }
+
+            const roofColor = item.inCampus
+              ? item.name?.toLowerCase().includes('surau') ? '#2d6a56' : '#8a3a2d'
+              : '#756f68';
+
+            return (
+              <group scale={[1, Math.max(0.01, grow), 1]}>
+                <mesh geometry={wallGeo} castShadow receiveShadow>
+                  <meshStandardMaterial color={item.inCampus ? '#efe8dc' : '#cfc7b9'} roughness={item.inCampus ? 0.82 : 0.94} />
+                </mesh>
+                <mesh geometry={roofGeo} position={[0, item.height, 0]} castShadow receiveShadow>
+                  <meshStandardMaterial color={roofColor} roughness={0.68} metalness={0.14} />
+                </mesh>
+              </group>
+            );
+          };
+
+          const FallbackBlock: React.FC<{ b: (typeof FALLBACK_BLOCKS)[number] }> = ({ b }) => {
+            const frame = useCurrentFrame();
+            const { fps } = useVideoConfig();
+            const sec = frame / fps;
+            const [w, h, d] = b.size;
+            const grow = spring({ frame: Math.max(0, frame - b.startSec * fps), fps, config: { damping: 18, stiffness: 55 } });
+            const showPreviewEarly = sec < 6;
+            const effScale = showPreviewEarly ? 1 : Math.max(0.01, grow);
+            if (!showPreviewEarly && sec < b.startSec - 1.5) return null;
+            if (!showPreviewEarly && sec < b.startSec) {
+              return (
+                <mesh position={[b.pos[0], 0.3, b.pos[2]]}>
+                  <boxGeometry args={[w, 0.6, d]} />
+                  <meshBasicMaterial color="#4ce0ff" wireframe transparent opacity={0.65} />
+                </mesh>
+              );
+            }
+            return (
+              <group position={[b.pos[0], 0, b.pos[2]]} scale={[1, effScale, 1]}>
+                <mesh position={[0, h / 2, 0]} castShadow receiveShadow>
+                  <boxGeometry args={[w, h, d]} />
+                  <meshStandardMaterial color={b.wall} roughness={0.85} />
+                </mesh>
+                {Array.from({ length: b.floors }).map((_, i) => (
+                  <mesh key={i} position={[0, (h / b.floors) * (i + 0.58), d / 2 + 0.06]}>
+                    <boxGeometry args={[w - 1.6, 1.15, 0.08]} />
+                    <meshStandardMaterial color="#1f2e3b" roughness={0.25} metalness={0.5} />
+                  </mesh>
+                ))}
+                <mesh position={[0, h + 0.9, 0]} castShadow receiveShadow>
+                  <boxGeometry args={[w + 1.4, 1.5, d + 1.4]} />
+                  <meshStandardMaterial color={b.roof} roughness={0.68} />
+                </mesh>
+              </group>
+            );
+          };
+
+          export const SmktaScene: React.FC = () => {
+            const frame = useCurrentFrame();
+            const { durationInFrames } = useVideoConfig();
+            const { camera } = useThree();
+
+            const buildings = (osmData.buildings || []) as OsmBuilding[];
+            const roads = (osmData.roads || []) as OsmRoad[];
+            const pitches = (osmData.pitches || []) as OsmPitch[];
+            const hasOsm = buildings.length > 0;
+
+            const { grassTex, roadTex } = useMemo(() => {
+              const g = makeNoiseTexture('#4f6f3f', '#2f4526');
+              g.repeat.set(18, 18);
+              const r = makeNoiseTexture('#393d41', '#232629', true);
+              r.repeat.set(1, 20);
+              return { grassTex: g, roadTex: r };
+            }, []);
+
+            const roadGeos = useMemo(
+              () => roads.map((r) => ({ id: r.id, geo: makeRoadGeo(r.points, r.width) })),
+              [roads]
+            );
+            const pitchGeos = useMemo(
+              () => pitches.map((p) => {
+                const g = new THREE.ShapeGeometry(makeShape(p.points));
+                g.rotateX(-Math.PI / 2);
+                return { id: p.id, color: p.sport?.includes('tennis') ? '#2d6e7b' : '#3c7a3e', geo: g };
+              }),
+              [pitches]
+            );
+
+            const trees = useMemo(() => {
+              const arr: [number, number, number][] = [];
+              for (let i = 0; i < 40; i++) {
+                const a = (i / 40) * Math.PI * 2;
+                const rad = 72 + ((i * 19) % 24);
+                arr.push([Math.cos(a) * rad, 0, Math.sin(a) * rad]);
+              }
+              return arr;
+            }, []);
+
+            useLayoutEffect(() => {
+              const t = frame / durationInFrames;
+              const angle = interpolate(t, [0, 0.25, 0.65, 1], [-0.85, 0.35, 1.9, 3.4]);
+              const radius = interpolate(t, [0, 0.2, 0.5, 0.8, 1], [128, 74, 62, 70, 118]);
+              const height = interpolate(t, [0, 0.2, 0.45, 0.78, 1], [76, 26, 21, 28, 60]);
+              camera.position.set(Math.sin(angle) * radius, height, Math.cos(angle) * radius);
+              camera.lookAt(0, 4.5, 0);
+            }, [frame, durationInFrames, camera]);
+
+            return (
+              <>
+                <color attach="background" args={['#dbc8ab']} />
+                <fog attach="fog" args={['#dbc8ab', 110, 310]} />
+                <hemisphereLight args={['#ffe8c8', '#3c5238', 0.7]} />
+                <directionalLight
+                  position={[80, 56, 42]}
+                  intensity={2.4}
+                  color="#ffd49b"
+                  castShadow
+                  shadow-mapSize={[1024, 1024]}
+                  shadow-camera-left={-110}
+                  shadow-camera-right={110}
+                  shadow-camera-top={110}
+                  shadow-camera-bottom={-110}
+                  shadow-bias={-0.0005}
+                />
+
+                <mesh rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+                  <planeGeometry args={[520, 520]} />
+                  <meshStandardMaterial map={grassTex} roughness={0.95} />
+                </mesh>
+
+                {hasOsm ? (
+                  <>
+                    {roadGeos.map((r) => (
+                      <mesh key={r.id} geometry={r.geo} receiveShadow>
+                        <meshStandardMaterial color="#363a3e" roughness={0.92} />
+                      </mesh>
+                    ))}
+                    {pitchGeos.map((p) => (
+                      <mesh key={p.id} geometry={p.geo} position={[0, 0.08, 0]} receiveShadow>
+                        <meshStandardMaterial color={p.color} roughness={0.9} />
+                      </mesh>
+                    ))}
+                    {buildings.map((b, i) => (
+                      <OsmBuildingMesh key={b.id} item={b} idx={i} />
+                    ))}
+                  </>
+                ) : (
+                  <>
+                    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.05, -28]} receiveShadow>
+                      <planeGeometry args={[240, 9.5]} />
+                      <meshStandardMaterial map={roadTex} roughness={0.9} />
+                    </mesh>
+                    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[-6, 0.08, 34]} receiveShadow>
+                      <planeGeometry args={[48, 28]} />
+                      <meshStandardMaterial color="#3c7a3e" roughness={0.95} />
+                    </mesh>
+                    <mesh rotation={[-Math.PI / 2, 0, 0]} position={[28, 0.09, 34]} receiveShadow>
+                      <planeGeometry args={[18, 28]} />
+                      <meshStandardMaterial color="#2f6c7a" roughness={0.82} />
+                    </mesh>
+                    {FALLBACK_BLOCKS.map((b) => (
+                      <FallbackBlock key={b.id} b={b} />
+                    ))}
+                  </>
+                )}
+
+                {trees.map(([x, y, z], i) => (
+                  <group key={i} position={[x, y, z]}>
+                    <mesh position={[0, 2.2, 0]} castShadow>
+                      <cylinderGeometry args={[0.32, 0.45, 4.4, 6]} />
+                      <meshStandardMaterial color="#4e3927" roughness={0.95} />
+                    </mesh>
+                    <mesh position={[0, 5.5, 0]} castShadow>
+                      <dodecahedronGeometry args={[3.0 + (i % 3) * 0.45, 1]} />
+                      <meshStandardMaterial color={i % 2 === 0 ? '#325a30' : '#3d6938'} roughness={0.9} />
+                    </mesh>
+                  </group>
+                ))}
+              </>
+            );
+          };
+          EOF
+
+          cat <<'EOF' > src/components/HudOverlay.tsx
+          import React from 'react';
+          import { interpolate, useCurrentFrame, useVideoConfig } from 'remotion';
+
+          const CHAPTERS = [
+            { from: 0, to: 12, year: 'PEKAN, PAHANG', title: 'SMK Tengku Abdullah (CEA5054)' },
+            { from: 12, to: 24, year: '1965', title: 'Sekolah Aneka Jurusan — Menumpang di SK Pusat (SK Seri Biram)' },
+            { from: 24, to: 38, year: '1967 – 1969', title: 'Kampus Jalan Haji Montok & Perasmian Diraja (23 Mei 1969)' },
+            { from: 38, to: 52, year: '1979 – 1990', title: 'Nama SMK Tengku Abdullah • Surau (1985) • Padang (1986) • Tenis (1990)' },
+            { from: 52, to: 65, year: '2002 – 2010', title: 'PPKI • Blok 4 Tingkat (2009) • Persekolahan Satu Sesi (2010)' },
+            { from: 65, to: 75, year: 'LEGASI', title: 'Jalan Haji Montok, 26600 Pekan  |  © OpenStreetMap contributors' },
+          ];
+
+          export const HudOverlay: React.FC = () => {
+            const frame = useCurrentFrame();
+            const { fps } = useVideoConfig();
+            const sec = frame / fps;
+            const active = CHAPTERS.find((c) => sec >= c.from && sec < c.to);
+            if (!active) return null;
+
+            const opacity = interpolate(
+              sec,
+              [active.from, active.from + 0.6, active.to - 0.6, active.to],
+              [0, 1, 1, 0],
+              { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }
+            );
+
+            return (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: 72,
+                  bottom: 68,
+                  opacity,
+                  color: '#f7f2e8',
+                  fontFamily: 'system-ui, -apple-system, sans-serif',
+                  textShadow: '0 2px 18px rgba(0,0,0,0.68)',
+                  borderLeft: '4px solid #e6b86a',
+                  paddingLeft: 20,
+                }}
+              >
+                <div style={{ fontSize: 18, letterSpacing: 4, color: '#e6b86a', fontWeight: 700 }}>
+                  {active.year}
+                </div>
+                <div style={{ fontSize: 34, fontWeight: 600, marginTop: 6 }}>{active.title}</div>
+              </div>
+            );
+          };
+          EOF
+
+          cat <<'EOF' > src/Video.tsx
+          import React from 'react';
+          import { AbsoluteFill, useVideoConfig } from 'remotion';
+          import { ThreeCanvas } from '@remotion/three';
+          import { SmktaScene } from './components/SmktaScene';
+          import { CinematicPost } from './shaders/CinematicPost';
+          import { HudOverlay } from './components/HudOverlay';
+
+          export const SmktaVideo: React.FC = () => {
+            const { width, height } = useVideoConfig();
+            return (
+              <AbsoluteFill style={{ backgroundColor: '#0e1114' }}>
+                <ThreeCanvas
+                  width={width}
+                  height={height}
+                  shadows
+                  gl={{ preserveDrawingBuffer: true, antialias: true }}
+                  camera={{ fov: 42, near: 0.5, far: 650, position: [95, 55, 85] }}
+                >
+                  <SmktaScene />
+                  <CinematicPost />
+                </ThreeCanvas>
+                <HudOverlay />
+              </AbsoluteFill>
+            );
+          };
+          EOF
+
+      - name: 6. Pasang pakej npm
+        run: npm install --legacy-peer-deps
+
+      - name: 7. Tarik footprint sebenar OSM (3.48728, 103.39642)
+        run: node scripts/fetch-osm.mjs
+
+      - name: 8. Jana Voice Over Bahasa Melayu & Audio Master
+        run: bash scripts/build-audio.sh
+
+      - name: 9. Render video 3D Remotion + Three.js (--gl=swangle)
         run: |
-          if [ "${{ inputs.mode }}" = "preview" ]; then
-            FRAMES="--frames=0-299"
+          MODE="${{ inputs.mode || 'preview' }}"
+          SCALE="${{ inputs.scale || '0.667' }}"
+          if [ "$MODE" = "preview" ]; then
+            FRAMES="--frames=0-149"
             AUDIO_LEN="5"
           else
             FRAMES=""
@@ -80,14 +778,15 @@ jobs:
 
           npx remotion render src/index.ts SmktaDocumentary out/smkta_raw.mp4 \
             --gl=swangle \
-            --scale=${{ inputs.scale }} \
+            --scale="$SCALE" \
             --concurrency=2 \
             --timeout=120000 \
             $FRAMES
 
           echo "AUDIO_LEN=$AUDIO_LEN" >> "$GITHUB_ENV"
+          echo "MODE_NAME=$MODE" >> "$GITHUB_ENV"
 
-      - name: 9. Cantumkan video + audio (FFmpeg)
+      - name: 10. Cantumkan video + audio (FFmpeg)
         run: |
           ffmpeg -y \
             -i out/smkta_raw.mp4 \
@@ -98,10 +797,10 @@ jobs:
             -shortest \
             out/SMKTA_DOCUMENTARY_FINAL.mp4
 
-      - name: 10. Muat naik hasil video MP4 & sari kata SRT
+      - name: 11. Muat naik hasil video MP4 & sari kata SRT
         uses: actions/upload-artifact@v4
         with:
-          name: smkta-documentary-${{ inputs.mode }}
+          name: smkta-documentary-${{ env.MODE_NAME }}
           path: |
             out/SMKTA_DOCUMENTARY_FINAL.mp4
             public/vo_smkta.srt
