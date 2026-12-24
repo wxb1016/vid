@@ -15,13 +15,13 @@ on:
           - preview
           - full
       scale:
-        description: 'Skala resolusi (0.5 = 540p, 0.667 = 720p, 1 = 1080p)'
+        description: 'Skala resolusi (0.5 = 960x540, 0.75 = 1440x810, 1 = 1920x1080)'
         required: true
-        default: '0.667'
+        default: '0.5'
         type: choice
         options:
           - '0.5'
-          - '0.667'
+          - '0.75'
           - '1'
 
 jobs:
@@ -194,7 +194,7 @@ jobs:
                 raw = await res.json();
                 break;
               } catch (err) {
-                console.warn(`Overpass cuba gagal (${url}):`, err.message);
+                console.warn(`Overpass gagal (${url}):`, err.message);
               }
             }
 
@@ -767,7 +767,7 @@ jobs:
       - name: 9. Render video 3D Remotion + Three.js (--gl=swangle)
         run: |
           MODE="${{ inputs.mode || 'preview' }}"
-          SCALE="${{ inputs.scale || '0.667' }}"
+          SCALE="${{ inputs.scale || '0.5' }}"
           if [ "$MODE" = "preview" ]; then
             FRAMES="--frames=0-149"
             AUDIO_LEN="5"
