@@ -1,0 +1,108 @@
+name: Render SMKTA 3D Documentary
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Mod render (preview = 5 saat laju untuk semakan, full = 75 saat penuh)'
+        required: true
+        default: 'preview'
+        type: choice
+        options:
+          - preview
+          - full
+      scale:
+        description: 'Skala resolusi (0.5 = 540p laju, 0.667 = 720p, 1 = 1080p penuh)'
+        required: true
+        default: '0.667'
+        type: choice
+        options:
+          - '0.5'
+          - '0.667'
+          - '1'
+
+jobs:
+  render-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: 1. Muat turun kod repo
+        uses: actions/checkout@v4
+
+      - name: 2. Sediakan Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 3. Sediakan Python 3.11 (untuk Edge-TTS)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 4. Pasang FFmpeg, Edge-TTS & dependencies Chromium headless
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            ffmpeg \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+            libgbm1 libpango-1.0-0 libcairo2 libasound2t64 || \
+          sudo apt-get install -y -qq libasound2
+          pip install --quiet edge-tts
+
+      - name: 5. Pasang pakej npm
+        run: npm install
+
+      - name: 6. Tarik footprint sebenar OSM (jika src/data/osm_smkta.json belum wujud)
+        run: |
+          mkdir -p src/data public out
+          if [ ! -f "src/data/osm_smkta.json" ]; then
+            node scripts/fetch-osm.mjs
+          else
+            echo "Menggunakan src/data/osm_smkta.json sedia ada."
+          fi
+
+      - name: 7. Jana Voice Over Bahasa Melayu & Audio Master
+        run: |
+          chmod +x scripts/build-audio.sh
+          bash scripts/build-audio.sh
+
+      - name: 8. Render video 3D Remotion + Three.js (--gl=swangle)
+        run: |
+          if [ "${{ inputs.mode }}" = "preview" ]; then
+            FRAMES="--frames=0-299"
+            AUDIO_LEN="5"
+          else
+            FRAMES=""
+            AUDIO_LEN="75"
+          fi
+
+          npx remotion render src/index.ts SmktaDocumentary out/smkta_raw.mp4 \
+            --gl=swangle \
+            --scale=${{ inputs.scale }} \
+            --concurrency=2 \
+            --timeout=120000 \
+            $FRAMES
+
+          echo "AUDIO_LEN=$AUDIO_LEN" >> "$GITHUB_ENV"
+
+      - name: 9. Cantumkan video + audio (FFmpeg)
+        run: |
+          ffmpeg -y \
+            -i out/smkta_raw.mp4 \
+            -i out/master_audio.wav \
+            -c:v copy \
+            -c:a aac -b:a 192k \
+            -t "$AUDIO_LEN" \
+            -shortest \
+            out/SMKTA_DOCUMENTARY_FINAL.mp4
+
+      - name: 10. Muat naik hasil video MP4 & sari kata SRT
+        uses: actions/upload-artifact@v4
+        with:
+          name: smkta-documentary-${{ inputs.mode }}
+          path: |
+            out/SMKTA_DOCUMENTARY_FINAL.mp4
+            public/vo_smkta.srt
+          retention-days: 14
